@@ -1,0 +1,11 @@
+{
+  "agy-qqbot-bridge": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python ./hooks/on_stop.py",
+        "timeout": 8
+      }
+    ]
+  }
+}

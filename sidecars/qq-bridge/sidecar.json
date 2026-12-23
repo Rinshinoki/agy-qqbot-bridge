@@ -1,0 +1,92 @@
+{
+  "display_name": "QQ 机器人桥接",
+  "description": "将 QQ 官方机器人（WebSocket 长连接）桥接到本机桌面端 Antigravity 对话，内置中文状态与运维面板。",
+  "command": "python",
+  "args": [
+    "main.py"
+  ],
+  "restart_policy": "always",
+  "has_web_ui": true,
+  "ui_config": {
+    "display_name": "QQ 机器人桥接",
+    "views": [
+      {
+        "title": "QQ 机器人桥接",
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE"
+      }
+    ]
+  },
+  "env": {
+    "QQ_APP_ID": "${qq_app_id}",
+    "QQ_APP_SECRET": "${qq_app_secret}",
+    "QQ_ALLOWED_OPENIDS": "${allowed_openids}",
+    "QQ_DEFAULT_WORKSPACE": "${default_workspace}",
+    "QQ_DEFAULT_MODEL": "${default_model}",
+    "QQ_IPC_PORT": "${ipc_port}",
+    "QQ_PROXY_URL": "${proxy_url}",
+    "PYTHONUTF8": "1",
+    "NO_PROXY": "*",
+    "HTTP_PROXY": "",
+    "HTTPS_PROXY": ""
+  },
+  "arguments": [
+    {
+      "key": "qq_app_id",
+      "description": "QQ 官方机器人 AppID（在 QQ 开放平台 q.qq.com「开发设置」中获取）",
+      "string_arg": {
+        "placeholder": "请输入 QQ 机器人 AppID"
+      }
+    },
+    {
+      "key": "qq_app_secret",
+      "description": "QQ 官方机器人 AppSecret 密钥（在 q.qq.com「开发设置」中获取，仅本地保存）",
+      "string_arg": {
+        "placeholder": "请输入 QQ 机器人 AppSecret"
+      }
+    },
+    {
+      "key": "allowed_openids",
+      "description": "允许触发本机 Antigravity 的 QQ 用户 openid 白名单（多个用逗号分隔）。首次使用请先保留默认占位值 none，给机器人发一条消息后，在侧边栏面板或 bridge.log 中复制你的 openid 替换此处。",
+      "string_arg": {
+        "default_value": "none",
+        "placeholder": "首次填 none，拿到 openid 后替换（多个用逗号分隔）"
+      }
+    },
+    {
+      "key": "default_workspace",
+      "description": "QQ 对话默认绑定的本地工作区目录（Default Workspace）",
+      "workspace_arg": {}
+    },
+    {
+      "key": "default_model",
+      "description": "QQ 绑定工作区新建对话默认使用的模型 ID（默认 gemini-4-hydrogen-low 即 Flash/Hydrogen 低思考强度；也支持 gemini-helium-low、flash_lite、中文别名如 氦轻/氢低，或填 default 跟随系统默认）。可在工作区放置 .agy-qqbot.json 按工作区独立锁定模型。",
+      "string_arg": {
+        "default_value": "gemini-4-hydrogen-low",
+        "placeholder": "gemini-4-hydrogen-low"
+      }
+    },
+    {
+      "key": "ipc_port",
+      "description": "本地回环 IPC 端口（默认 18765，开启侧边栏时优先使用宿主分配端口）",
+      "string_arg": {
+        "default_value": "18765",
+        "placeholder": "18765"
+      }
+    },
+    {
+      "key": "proxy_url",
+      "description": "可选：QQ 机器人专用代理地址（如 http://127.0.0.1:7892），用于固定出口 IP 避免校园网触发 QQ 白名单报错。不需要代理请保留默认 none（直连）。",
+      "string_arg": {
+        "default_value": "none",
+        "placeholder": "none（直连）或 http://127.0.0.1:7892"
+      }
+    }
+  ],
+  "agent_permissions": {
+    "workspace_uris": [
+      "${default_workspace}"
+    ],
+    "allows_user_interactions": true
+  }
+}

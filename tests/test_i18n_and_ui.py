@@ -28,13 +28,15 @@ class TestWebUiAndEndpoints(unittest.IsolatedAsyncioTestCase):
                 allowed_openids={"ok-user"},
                 proxy_url="http://alice:secret@127.0.0.1:7892",
             )
-            runner, _site, port, _token, _ipc_path = await start_ipc_server(
+            runner, _site, port, token, _ipc_path = await start_ipc_server(
                 coordinator, data_dir, preferred_port=0
             )
+            auth = {"X-Bridge-Token": token}
             try:
                 async with aiohttp.ClientSession() as session:
                     async with session.get(f"http://127.0.0.1:{port}/") as resp:
                         self.assertEqual(resp.status, 200)
+                        self.assertEqual(resp.headers.get("Cache-Control"), "no-store")
                         html = await resp.text()
                         self.assertNotIn("btn-lang-toggle", html)
                         self.assertNotIn("btn-lang-auto", html)
@@ -45,8 +47,11 @@ class TestWebUiAndEndpoints(unittest.IsolatedAsyncioTestCase):
                         self.assertIn("btn-logs-refresh", html)
                         self.assertIn("运行状态", html)
                         self.assertIn("最近日志", html)
+                        self.assertIn(token, html)
 
-                    async with session.get(f"http://127.0.0.1:{port}/api/status") as resp:
+                    async with session.get(
+                        f"http://127.0.0.1:{port}/api/status", headers=auth
+                    ) as resp:
                         self.assertEqual(resp.status, 200)
                         data = await resp.json()
                         self.assertEqual(data["status"], "ok")
@@ -60,7 +65,9 @@ class TestWebUiAndEndpoints(unittest.IsolatedAsyncioTestCase):
                         "\n".join(f"2026-12-23 [INFO] line-{i}" for i in range(1, 41)) + "\n",
                         encoding="utf-8",
                     )
-                    async with session.get(f"http://127.0.0.1:{port}/api/logs?lines=30") as resp:
+                    async with session.get(
+                        f"http://127.0.0.1:{port}/api/logs?lines=30", headers=auth
+                    ) as resp:
                         self.assertEqual(resp.status, 200)
                         log_data = await resp.json()
                         self.assertEqual(log_data["count"], 30)
@@ -79,13 +86,16 @@ class TestWebUiAndEndpoints(unittest.IsolatedAsyncioTestCase):
                     )
                     coordinator._get_queue("c2c:stuck-user").append(("queued prompt", "m-2"))
 
-                    async with session.get(f"http://127.0.0.1:{port}/api/status") as resp:
+                    async with session.get(
+                        f"http://127.0.0.1:{port}/api/status", headers=auth
+                    ) as resp:
                         st_data = await resp.json()
                         self.assertEqual(st_data["sessions"][0]["queue_size"], 1)
 
                     async with session.post(
                         f"http://127.0.0.1:{port}/api/sessions/unlock",
                         json={"qq_key": "c2c:stuck-user"},
+                        headers=auth,
                     ) as resp:
                         self.assertEqual(resp.status, 200)
                         unlock_data = await resp.json()
@@ -98,6 +108,7 @@ class TestWebUiAndEndpoints(unittest.IsolatedAsyncioTestCase):
                     async with session.post(
                         f"http://127.0.0.1:{port}/api/sessions/reset",
                         json={"qq_key": "c2c:stuck-user"},
+                        headers=auth,
                     ) as resp:
                         self.assertEqual(resp.status, 200)
                         reset_data = await resp.json()
@@ -109,6 +120,7 @@ class TestWebUiAndEndpoints(unittest.IsolatedAsyncioTestCase):
                     async with session.post(
                         f"http://127.0.0.1:{port}/api/sessions/unlock",
                         json={"qq_key": "c2c:does-not-exist"},
+                        headers=auth,
                     ) as resp:
                         self.assertEqual(resp.status, 404)
             finally:

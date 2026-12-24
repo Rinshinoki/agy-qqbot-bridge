@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import logging
 import os
@@ -151,6 +152,7 @@ from agy_client import (
 from attachments import (
     AttachmentResult,
     DEFAULT_MAX_ATTACHMENT_BYTES,
+    _validate_download_url,
     download_attachments,
     extract_attachments,
     format_attachments_prompt,
@@ -171,8 +173,12 @@ from workspace_manager import (
     find_workspace,
     format_create_project_reply,
     format_workspaces_summary,
+    is_path_within_roots,
     list_conversations as list_agy_conversations,
     list_workspaces as list_agy_workspaces,
+    parse_allowed_roots,
+    read_conversation_transcript,
+    resolve_allowed_roots,
     resolve_projects_root,
 )
 
@@ -186,10 +192,17 @@ BRIDGE_VERSION = "1.0.0"
 DEFAULT_MODEL = DEFAULT_FLASH_LOW_MODEL
 DEFAULT_MAX_ATTACHMENT_MB = 20.0
 MAX_OUTBOUND_FILE_BYTES = 5 * 1024 * 1024
+DEFAULT_MAX_OUTBOUND_FILE_MB = 100.0
+MAX_CHUNKED_UPLOAD_BYTES = int(DEFAULT_MAX_OUTBOUND_FILE_MB * 1024 * 1024)
+UPLOAD_MD5_10M_BYTES = 10002432
+DEFAULT_CHUNK_SIZE_BYTES = 5 * 1024 * 1024
+UPLOAD_PART_FINISH_RETRY_CODES = ("40093001",)
 DEFAULT_LOG_TAIL_LINES = 30
 MAX_LOG_TAIL_LINES = 200
 DEFAULT_PROGRESS_HINT_SECONDS = 30.0
 DEFAULT_TASK_TIMEOUT_SECONDS = 300.0
+DEFAULT_TASK_INSPECT_INTERVAL_SECONDS = 60.0
+DEFAULT_TASK_STALE_SECONDS = 300.0
 DEFAULT_MAX_AUTO_WAKES = 5
 MAX_TASK_SUMMARY_CHARS = 600
 
@@ -288,6 +301,37 @@ def _split_newproject_command(cleaned: str) -> tuple[bool, str]:
     return False, ""
 
 
+def _compute_file_hashes(file_path: Path) -> tuple[str, str, str]:
+    """Compute (md5_hex, sha1_hex, md5_10m_hex) in streaming fashion."""
+    md5_all = hashlib.md5()
+    sha1_all = hashlib.sha1()
+    md5_10m = hashlib.md5()
+    remaining_10m = UPLOAD_MD5_10M_BYTES
+    with file_path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            md5_all.update(chunk)
+            sha1_all.update(chunk)
+            if remaining_10m > 0:
+                head = chunk[:remaining_10m]
+                md5_10m.update(head)
+                remaining_10m -= len(head)
+    return md5_all.hexdigest(), sha1_all.hexdigest(), md5_10m.hexdigest()
+
+
+def _read_file_slice(file_path: Path, offset: int, size: int) -> bytes:
+    with file_path.open("rb") as fh:
+        fh.seek(offset)
+        return fh.read(size)
+
+
+def _is_retryable_part_finish_error(exc: Exception) -> bool:
+    text = str(exc)
+    return any(code in text for code in UPLOAD_PART_FINISH_RETRY_CODES)
+
+
 def parse_non_negative_float(raw: str | None, default: float) -> float:
     """Parse an optional non-negative float env value (0 disables the feature)."""
     val = (raw or "").strip()
@@ -344,10 +388,59 @@ def _default_kill_pid(pid: int) -> None:
         os.kill(pid, signal.SIGTERM)
 
 
+def _is_bridge_python_process(pid: int) -> bool:
+    """Best-effort verification that ``pid`` belongs to a Python process before terminating it."""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            proc = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        for line in proc.stdout.splitlines():
+            stripped = line.strip()
+            if not stripped.startswith('"'):
+                continue
+            image_name = stripped.split('"', 2)[1].lower()
+            return "python" in image_name
+        return False
+
+    cmdline_path = Path(f"/proc/{pid}/cmdline")
+    if cmdline_path.is_file():
+        try:
+            cmdline = cmdline_path.read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="replace").lower()
+        except OSError:
+            return False
+        return "python" in cmdline
+
+    try:
+        proc = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "comm="],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "python" in proc.stdout.strip().lower()
+
+
 def enforce_single_instance(
     pid_file: Path,
     current_pid: int | None = None,
     killer: Callable[[int], None] | None = None,
+    process_verifier: Callable[[int], bool] | None = None,
 ) -> int | None:
     """Terminate a previous bridge instance recorded in ``pid_file`` and write ``current_pid``."""
     pid = os.getpid() if current_pid is None else int(current_pid)
@@ -358,12 +451,14 @@ def enforce_single_instance(
         except (OSError, ValueError):
             old_pid = 0
         if old_pid > 0 and old_pid != pid:
-            kill_fn = killer or _default_kill_pid
-            try:
-                kill_fn(old_pid)
-                terminated_pid = old_pid
-            except (ProcessLookupError, OSError):
-                pass
+            verify_fn = process_verifier or _is_bridge_python_process
+            if verify_fn(old_pid):
+                kill_fn = killer or _default_kill_pid
+                try:
+                    kill_fn(old_pid)
+                    terminated_pid = old_pid
+                except (ProcessLookupError, OSError):
+                    pass
     pid_file.parent.mkdir(parents=True, exist_ok=True)
     pid_file.write_text(str(pid), encoding="utf-8")
     return terminated_pid
@@ -437,7 +532,12 @@ class BridgeCoordinator:
         task_timeout_seconds: float = DEFAULT_TASK_TIMEOUT_SECONDS,
         attachment_downloader: Callable[..., Awaitable[AttachmentResult]] | None = None,
         max_attachment_bytes: int = DEFAULT_MAX_ATTACHMENT_BYTES,
+        max_outbound_file_bytes: int = MAX_CHUNKED_UPLOAD_BYTES,
         max_auto_wakes: int = DEFAULT_MAX_AUTO_WAKES,
+        allowed_roots: list[str] | list[Path] | None = None,
+        task_inspect_interval_seconds: float = DEFAULT_TASK_INSPECT_INTERVAL_SECONDS,
+        task_stale_seconds: float = DEFAULT_TASK_STALE_SECONDS,
+        transcript_reader: Callable[..., dict[str, object]] | None = None,
     ) -> None:
         self.store = store
         self.agy = agy
@@ -445,6 +545,11 @@ class BridgeCoordinator:
         self.default_workspace = (
             normalize_workspace_path(default_workspace) if default_workspace else ""
         )
+        self._explicit_allowed_roots: list[Path] = [
+            Path(normalize_workspace_path(os.path.expandvars(os.path.expanduser(str(p))))).resolve()
+            for p in (allowed_roots or [])
+            if str(p).strip()
+        ]
         self.send_reply_fn = send_reply_fn
         self.send_file_fn = send_file_fn
         self.max_queue_size = max_queue_size
@@ -455,7 +560,12 @@ class BridgeCoordinator:
         self.task_timeout_seconds = max(0.0, float(task_timeout_seconds))
         self._attachment_downloader = attachment_downloader or download_attachments
         self.max_attachment_bytes = int(max_attachment_bytes)
+        self.max_outbound_file_bytes = max(MAX_OUTBOUND_FILE_BYTES, int(max_outbound_file_bytes))
         self.max_auto_wakes = max(0, int(max_auto_wakes))
+        self.task_inspect_interval_seconds = max(0.0, float(task_inspect_interval_seconds))
+        self.task_stale_seconds = max(0.0, float(task_stale_seconds))
+        self._transcript_reader = transcript_reader or read_conversation_transcript
+        self._task_inspector: asyncio.Task[None] | None = None
         self._locks: dict[str, asyncio.Lock] = {}
         self._queues: dict[str, deque[tuple[str, str]]] = {}
         self._watchdogs: dict[str, asyncio.Task[None]] = {}
@@ -480,6 +590,25 @@ class BridgeCoordinator:
         self._dispatch_tokens[qq_key] = token
         return token
 
+    def get_allowed_roots(self, *, include_data_dir: bool = False) -> list[Path]:
+        """Return effective allowed root directories for /cd and outbound file sending."""
+        if self._explicit_allowed_roots:
+            return list(self._explicit_allowed_roots)
+        env_roots = parse_allowed_roots(os.environ.get("QQ_ALLOWED_ROOTS"))
+        if env_roots:
+            return env_roots
+        extras: list[str | Path] = []
+        for sess in self.store.list_sessions(limit=50):
+            ws = str(sess.get("workspace_path") or "").strip()
+            if ws:
+                extras.append(ws)
+        if include_data_dir and self.data_dir is not None:
+            extras.append(self.data_dir)
+        return resolve_allowed_roots(
+            default_workspace=self.default_workspace,
+            extra_roots=extras,
+        )
+
     def _cancel_watchdog(self, qq_key: str, *, invalidate_token: bool = True) -> None:
         if invalidate_token:
             self._next_dispatch_token(qq_key)
@@ -488,12 +617,132 @@ class BridgeCoordinator:
             task.cancel()
 
     def shutdown(self) -> None:
-        """Cancel all active watchdog tasks."""
+        """Cancel all active watchdog and task inspector tasks."""
         current = asyncio.current_task()
+        if self._task_inspector is not None and not self._task_inspector.done() and self._task_inspector is not current:
+            self._task_inspector.cancel()
+        self._task_inspector = None
         for task in list(self._watchdogs.values()):
             if not task.done() and task is not current:
                 task.cancel()
         self._watchdogs.clear()
+
+    def start_task_inspector(self) -> None:
+        """Start periodic inspection for stale running watched_tasks."""
+        if self.task_inspect_interval_seconds <= 0 or self.task_stale_seconds <= 0:
+            return
+        if self._task_inspector is not None and not self._task_inspector.done():
+            return
+        self._task_inspector = asyncio.create_task(self._task_inspector_loop())
+
+    async def _task_inspector_loop(self) -> None:
+        try:
+            while True:
+                await asyncio.sleep(self.task_inspect_interval_seconds)
+                try:
+                    await self.inspect_stale_watched_tasks()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    self._logger.warning("Periodic watched_task inspection error: %s", exc)
+        except asyncio.CancelledError:
+            return
+
+    async def inspect_stale_watched_tasks(self, now: float | None = None) -> int:
+        """Recover stale running watched_tasks by reading their transcript.jsonl."""
+        if self.task_stale_seconds <= 0:
+            return 0
+        current_ts = time.time() if now is None else float(now)
+        running_tasks = self.store.list_watched_tasks(status="running", limit=50)
+        recovered = 0
+        for task in running_tasks:
+            conv_id = str(task.get("conversation_id") or "").strip()
+            if not conv_id:
+                continue
+            ref_ts = float(task.get("updated_at") or task.get("created_at") or 0.0)
+            if ref_ts <= 0 or (current_ts - ref_ts) < self.task_stale_seconds:
+                continue
+            try:
+                transcript = await asyncio.to_thread(
+                    self._transcript_reader,
+                    conv_id,
+                    turns=4,
+                    max_chars=MAX_TASK_SUMMARY_CHARS,
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._logger.warning(
+                    "Failed to inspect transcript for stale task #%s (%s): %s",
+                    task.get("id"),
+                    conv_id[:8],
+                    exc,
+                )
+                continue
+            if not isinstance(transcript, dict) or not transcript.get("found"):
+                continue
+            latest_reply = str(transcript.get("latest_reply") or "").strip()
+            if not latest_reply:
+                continue
+            summary = latest_reply
+            if len(summary) > MAX_TASK_SUMMARY_CHARS:
+                summary = summary[:MAX_TASK_SUMMARY_CHARS] + "\n...[已截断]"
+
+            updated_task = self.store.complete_watched_task(
+                conv_id,
+                status="completed",
+                summary=summary,
+            )
+            if updated_task is None:
+                continue
+            recovered += 1
+            self._logger.info(
+                "Recovered stale watched_task #%s (%s) from transcript.jsonl",
+                updated_task["id"],
+                conv_id[:8],
+            )
+            t_qq_key = str(updated_task.get("qq_key") or "").strip()
+            target_session = self.store.get_session(t_qq_key) if t_qq_key else None
+            if target_session is None:
+                continue
+            t_chat_type = str(target_session["chat_type"])
+            t_target_id = str(target_session["target_id"])
+            t_last_msg_id = str(target_session.get("last_msg_id") or "")
+            ws_label = (
+                str(updated_task.get("workspace_name") or "").strip()
+                or str(updated_task.get("workspace_path") or "").strip()
+                or "(未指定工作区)"
+            )
+            title_label = str(updated_task.get("title") or "").strip() or conv_id[:8]
+            push_text = t(
+                "task_recovered_push",
+                task_id=updated_task["id"],
+                workspace=ws_label,
+                title=title_label,
+                short_id=conv_id[:8],
+                summary=summary,
+            )
+            try:
+                for chunk in chunk_message(sanitize_for_qq(push_text)):
+                    await self._send(t_qq_key, t_chat_type, t_target_id, chunk, t_last_msg_id)
+            except Exception as exc:  # noqa: BLE001
+                self._logger.warning(
+                    "Failed to send recovered task push for #%s: %s",
+                    updated_task["id"],
+                    exc,
+                )
+            if bool(updated_task.get("auto_relay", 1)):
+                self.store.append_handoff_note(
+                    t_qq_key,
+                    {
+                        "task_id": updated_task["id"],
+                        "conversation_id": conv_id,
+                        "workspace": ws_label,
+                        "title": title_label,
+                        "status": "completed",
+                        "summary": summary,
+                        "completed_at": current_ts,
+                    },
+                )
+        return recovered
 
     def _start_watchdog(
         self,
@@ -879,13 +1128,6 @@ class BridgeCoordinator:
                 chat_type,
                 target_id,
             )
-            await self._send(
-                qq_key,
-                chat_type,
-                target_id,
-                t("unauthorized"),
-                msg_id,
-            )
             return
 
         cmd = cleaned.lower() if cleaned else ""
@@ -1267,6 +1509,17 @@ class BridgeCoordinator:
                     chat_type,
                     target_id,
                     t("cd_not_dir", path=normalized),
+                    msg_id,
+                )
+                return
+
+            allowed_roots = self.get_allowed_roots(include_data_dir=False)
+            if not allowed_roots or not is_path_within_roots(target_path, allowed_roots):
+                await self._send(
+                    qq_key,
+                    chat_type,
+                    target_id,
+                    t("cd_not_allowed", path=normalized),
                     msg_id,
                 )
                 return
@@ -1943,7 +2196,7 @@ class BridgeCoordinator:
         caption: str = "",
         file_name: str = "",
     ) -> tuple[int, dict[str, object]]:
-        """Validate, upload (<=5MB Base64), and send a local file to an allowlisted QQ target."""
+        """Validate, upload (Base64 <=5MB or chunked >5MB), and send a local file to an allowlisted QQ target."""
         raw_path = (file_path or "").strip()
         if not raw_path:
             return 400, {
@@ -1964,6 +2217,13 @@ class BridgeCoordinator:
                 "error_code": "sensitive_file_blocked",
                 "error": f"Blocked sensitive filename: {resolved_path.name}",
             }
+        allowed_roots = self.get_allowed_roots(include_data_dir=True)
+        if not allowed_roots or not is_path_within_roots(resolved_path, allowed_roots):
+            return 403, {
+                "ok": False,
+                "error_code": "path_not_allowed",
+                "error": f"File path is outside allowed roots: {resolved_path}",
+            }
         size_bytes = resolved_path.stat().st_size
         if size_bytes <= 0:
             return 400, {
@@ -1971,16 +2231,17 @@ class BridgeCoordinator:
                 "error_code": "file_not_found",
                 "error": f"Cannot send an empty file: {resolved_path}",
             }
-        if size_bytes > MAX_OUTBOUND_FILE_BYTES:
+        if size_bytes > self.max_outbound_file_bytes:
+            max_mb = round(self.max_outbound_file_bytes / (1024 * 1024), 1)
             return 413, {
                 "ok": False,
                 "error_code": "file_too_large",
                 "size_bytes": size_bytes,
-                "max_bytes": MAX_OUTBOUND_FILE_BYTES,
+                "max_bytes": self.max_outbound_file_bytes,
                 "error": (
-                    f"File size ({size_bytes} bytes) exceeds the 5MB Base64 direct-upload limit."
+                    f"File size ({size_bytes} bytes) exceeds the {max_mb}MB outbound upload limit."
                 ),
-                "hint": "请先将文件压缩（zip/7z）或缩小图片尺寸至 5MB 以内后再发送。",
+                "hint": f"请先将文件压缩（zip/7z）或缩小体积至 {max_mb}MB 以内后再发送。",
             }
 
         target_qq_key = (qq_key or "").strip()
@@ -2117,6 +2378,88 @@ class BridgeCoordinator:
         return 200, result
 
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _is_allowed_loopback_host(host_header: str) -> bool:
+    """Return True if an HTTP Host header targets loopback only (anti-DNS-rebinding)."""
+    raw = (host_header or "").strip().lower()
+    if not raw or any(ch in raw for ch in ("/", "\\", "@", " ", "\t", "\r", "\n")):
+        return False
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end < 0:
+            return False
+        hostname = raw[1:end]
+        rest = raw[end + 1 :]
+        if rest:
+            if not rest.startswith(":") or not rest[1:].isdigit():
+                return False
+        return hostname == "::1"
+    if ":" in raw:
+        hostname, port_str = raw.rsplit(":", 1)
+        if not port_str.isdigit():
+            return False
+    else:
+        hostname = raw
+    return hostname in _LOOPBACK_HOSTS
+
+
+def _is_allowed_origin(origin_header: str, request_host: str) -> bool:
+    """Return True only when an Origin header strictly matches the loopback request Host."""
+    raw = (origin_header or "").strip()
+    if not raw or raw.lower() == "null":
+        return False
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in {"http", "https"}:
+        return False
+    if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    hostname = (parsed.hostname or "").lower()
+    if hostname not in _LOOPBACK_HOSTS:
+        return False
+    return parsed.netloc.lower() == (request_host or "").strip().lower()
+
+
+def _restrict_file_to_current_user(path: Path) -> None:
+    """Best-effort restriction of a sensitive local file (e.g. ipc.json) to the current user."""
+    try:
+        if os.name == "nt":
+            username = (os.environ.get("USERNAME") or "").strip()
+            domain = (os.environ.get("USERDOMAIN") or "").strip()
+            principal = f"{domain}\\{username}" if (domain and username) else username
+            if not principal:
+                return
+            kwargs: dict[str, object] = {
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+                "timeout": 5,
+                "check": False,
+            }
+            create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            if create_no_window:
+                kwargs["creationflags"] = create_no_window
+            subprocess.run(
+                [
+                    "icacls",
+                    str(path),
+                    "/inheritance:r",
+                    "/grant:r",
+                    f"{principal}:(R,W)",
+                ],
+                **kwargs,
+            )
+        else:
+            os.chmod(path, 0o600)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Failed to restrict permissions on %s: %s", path, exc)
+
+
 def create_ipc_app(
     coordinator: BridgeCoordinator,
     token: str,
@@ -2126,7 +2469,45 @@ def create_ipc_app(
     if web is None:
         raise RuntimeError("aiohttp is required to run the local IPC HTTP server")
 
-    app = web.Application()
+    @web.middleware
+    async def ipc_security_middleware(
+        request: web.Request,
+        handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
+    ) -> web.StreamResponse:
+        host_header = request.headers.get("Host", "").strip()
+        if not _is_allowed_loopback_host(host_header):
+            return web.json_response(
+                {"ok": False, "error_code": "forbidden_host", "error": "forbidden_host"},
+                status=403,
+            )
+
+        path = request.path or ""
+        if path.startswith("/api/") or path.startswith("/hook/"):
+            origin = request.headers.get("Origin")
+            if origin is not None and not _is_allowed_origin(origin, host_header):
+                return web.json_response(
+                    {"ok": False, "error_code": "forbidden_origin", "error": "forbidden_origin"},
+                    status=403,
+                )
+            sec_fetch_site = request.headers.get("Sec-Fetch-Site")
+            if sec_fetch_site is not None and sec_fetch_site.strip().lower() not in {
+                "same-origin",
+                "none",
+            }:
+                return web.json_response(
+                    {"ok": False, "error_code": "forbidden_origin", "error": "forbidden_origin"},
+                    status=403,
+                )
+            provided = request.headers.get("X-Bridge-Token", "")
+            if not provided or not secrets.compare_digest(provided, token):
+                return web.json_response(
+                    {"ok": False, "error_code": "unauthorized", "error": "unauthorized"},
+                    status=401,
+                )
+
+        return await handler(request)
+
+    app = web.Application(middlewares=[ipc_security_middleware])
     resolved_data_dir = Path(data_dir) if data_dir is not None else coordinator.data_dir
 
     async def health_handler(_request: web.Request) -> web.Response:
@@ -2160,7 +2541,16 @@ def create_ipc_app(
         return web.json_response({"delivered": delivered})
 
     async def dashboard_handler(_request: web.Request) -> web.Response:
-        return web.Response(text=render_dashboard_html(), content_type="text/html", charset="utf-8")
+        return web.Response(
+            text=render_dashboard_html(bridge_token=token),
+            content_type="text/html",
+            charset="utf-8",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+            },
+        )
 
     async def status_handler(_request: web.Request) -> web.Response:
         sessions = coordinator.store.list_sessions(limit=20)
@@ -2500,12 +2890,14 @@ def create_ipc_app(
 
 def _write_ipc_file(ipc_path: Path, host: str, port: int, token: str) -> None:
     ipc_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = ipc_path.with_suffix(".json.tmp")
+    tmp_path = ipc_path.with_name(f".{ipc_path.name}.{secrets.token_hex(8)}.tmp")
     tmp_path.write_text(
         json.dumps({"host": host, "port": port, "token": token}, ensure_ascii=False),
         encoding="utf-8",
     )
+    _restrict_file_to_current_user(tmp_path)
     tmp_path.replace(ipc_path)
+    _restrict_file_to_current_user(ipc_path)
 
 
 async def start_ipc_server(
@@ -2625,30 +3017,157 @@ def _build_bot_class():
         ) -> dict[str, object]:
             from botpy.http import Route
 
-            raw_bytes = await asyncio.to_thread(file_path.read_bytes)
-            file_data_b64 = base64.b64encode(raw_bytes).decode("ascii")
-
+            size_bytes = file_path.stat().st_size
             if chat_type == "c2c":
                 upload_route = Route("POST", "/v2/users/{openid}/files", openid=target_id)
+                prepare_route = Route("POST", "/v2/users/{openid}/upload_prepare", openid=target_id)
+                part_finish_route = Route("POST", "/v2/users/{openid}/upload_part_finish", openid=target_id)
             elif chat_type == "group":
                 upload_route = Route(
                     "POST",
                     "/v2/groups/{group_openid}/files",
                     group_openid=target_id,
                 )
+                prepare_route = Route(
+                    "POST",
+                    "/v2/groups/{group_openid}/upload_prepare",
+                    group_openid=target_id,
+                )
+                part_finish_route = Route(
+                    "POST",
+                    "/v2/groups/{group_openid}/upload_part_finish",
+                    group_openid=target_id,
+                )
             else:
                 raise OutboundFileError("not_allowed", f"Unsupported chat_type: {chat_type}")
 
-            upload_payload = {
-                "file_type": int(file_type),
-                "file_name": file_name,
-                "file_data": file_data_b64,
-                "srv_send_msg": False,
-            }
-            try:
-                upload_resp = await self.api._http.request(upload_route, json=upload_payload)  # noqa: SLF001
-            except Exception as exc:  # noqa: BLE001
-                raise OutboundFileError("upload_failed", f"QQ v2 file upload failed: {exc}") from exc
+            if size_bytes <= MAX_OUTBOUND_FILE_BYTES:
+                raw_bytes = await asyncio.to_thread(file_path.read_bytes)
+                file_data_b64 = base64.b64encode(raw_bytes).decode("ascii")
+                upload_payload = {
+                    "file_type": int(file_type),
+                    "file_name": file_name,
+                    "file_data": file_data_b64,
+                    "srv_send_msg": False,
+                }
+                try:
+                    upload_resp = await self.api._http.request(upload_route, json=upload_payload)  # noqa: SLF001
+                except Exception as exc:  # noqa: BLE001
+                    raise OutboundFileError("upload_failed", f"QQ v2 file upload failed: {exc}") from exc
+                via = "qq_v2_base64"
+            else:
+                md5_hex, sha1_hex, md5_10m_hex = await asyncio.to_thread(_compute_file_hashes, file_path)
+                prepare_payload = {
+                    "file_type": int(file_type),
+                    "file_size": str(size_bytes),
+                    "file_name": file_name,
+                    "md5": md5_hex,
+                    "sha1": sha1_hex,
+                    "md5_10m": md5_10m_hex,
+                }
+                try:
+                    prep_resp = await self.api._http.request(prepare_route, json=prepare_payload)  # noqa: SLF001
+                except Exception as exc:  # noqa: BLE001
+                    raise OutboundFileError("upload_failed", f"QQ v2 upload_prepare failed: {exc}") from exc
+
+                upload_id = str(prep_resp.get("upload_id") or "").strip() if isinstance(prep_resp, dict) else ""
+                raw_block_size = prep_resp.get("block_size") if isinstance(prep_resp, dict) else None
+                try:
+                    block_size = int(raw_block_size) if raw_block_size else DEFAULT_CHUNK_SIZE_BYTES
+                except (TypeError, ValueError):
+                    block_size = DEFAULT_CHUNK_SIZE_BYTES
+                if block_size <= 0:
+                    block_size = DEFAULT_CHUNK_SIZE_BYTES
+                parts = prep_resp.get("parts") if isinstance(prep_resp, dict) else None
+                if not upload_id or not isinstance(parts, list) or not parts:
+                    raise OutboundFileError(
+                        "upload_failed",
+                        f"QQ v2 upload_prepare response missing upload_id or parts: {prep_resp!r}",
+                    )
+
+                sorted_parts = sorted(
+                    parts,
+                    key=lambda p: int(p.get("index", 0)) if isinstance(p, dict) else 0,
+                )
+                put_timeout = aiohttp.ClientTimeout(total=120)
+                async with aiohttp.ClientSession(timeout=put_timeout) as session:
+                    for fallback_idx, part in enumerate(sorted_parts):
+                        if not isinstance(part, dict):
+                            raise OutboundFileError("upload_failed", f"Invalid upload part entry: {part!r}")
+                        part_index = int(part.get("index", fallback_idx))
+                        presigned_url = str(part.get("presigned_url") or "").strip()
+                        if not presigned_url:
+                            raise OutboundFileError(
+                                "upload_failed",
+                                f"Upload part {part_index} missing presigned_url",
+                            )
+                        try:
+                            await _validate_download_url(presigned_url)
+                        except ValueError as exc:
+                            raise OutboundFileError(
+                                "upload_failed",
+                                f"Rejected unsafe presigned_url for part {part_index}: {exc}",
+                            ) from exc
+
+                        offset = fallback_idx * block_size
+                        chunk_bytes = await asyncio.to_thread(_read_file_slice, file_path, offset, block_size)
+                        if not chunk_bytes:
+                            raise OutboundFileError(
+                                "upload_failed",
+                                f"Empty chunk read for part {part_index} at offset {offset}",
+                            )
+                        chunk_md5 = hashlib.md5(chunk_bytes).hexdigest()
+                        try:
+                            async with session.put(
+                                presigned_url,
+                                data=chunk_bytes,
+                                allow_redirects=False,
+                            ) as put_resp:
+                                if put_resp.status < 200 or put_resp.status >= 300:
+                                    raise OutboundFileError(
+                                        "upload_failed",
+                                        f"COS PUT failed for part {part_index}: HTTP {put_resp.status}",
+                                    )
+                        except OutboundFileError:
+                            raise
+                        except Exception as exc:  # noqa: BLE001
+                            raise OutboundFileError(
+                                "upload_failed",
+                                f"COS PUT error for part {part_index}: {exc}",
+                            ) from exc
+
+                        finish_payload = {
+                            "upload_id": upload_id,
+                            "part_index": part_index,
+                            "block_size": str(len(chunk_bytes)),
+                            "md5": chunk_md5,
+                        }
+                        last_finish_exc: Exception | None = None
+                        for attempt in range(3):
+                            try:
+                                await self.api._http.request(part_finish_route, json=finish_payload)  # noqa: SLF001
+                                last_finish_exc = None
+                                break
+                            except Exception as exc:  # noqa: BLE001
+                                last_finish_exc = exc
+                                if attempt < 2 and _is_retryable_part_finish_error(exc):
+                                    await asyncio.sleep(0.5 * (attempt + 1))
+                                    continue
+                                break
+                        if last_finish_exc is not None:
+                            raise OutboundFileError(
+                                "upload_failed",
+                                f"QQ v2 upload_part_finish failed for part {part_index}: {last_finish_exc}",
+                            ) from last_finish_exc
+
+                try:
+                    upload_resp = await self.api._http.request(  # noqa: SLF001
+                        upload_route,
+                        json={"upload_id": upload_id, "srv_send_msg": False},
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    raise OutboundFileError("upload_failed", f"QQ v2 chunked merge failed: {exc}") from exc
+                via = "qq_v2_chunked"
 
             file_info = ""
             if isinstance(upload_resp, dict):
@@ -2704,7 +3223,7 @@ def _build_bot_class():
 
             return {
                 "mode": mode,
-                "via": "qq_v2_base64",
+                "via": via,
             }
 
     return QQBridgeBot
@@ -2722,6 +3241,7 @@ async def _run_gateway(
         data_dir,
         preferred_port=preferred_port,
     )
+    coordinator.start_task_inspector()
     try:
         if not app_id or not app_secret:
             coordinator.credentials_configured = False
@@ -2774,6 +3294,7 @@ def main() -> None:
     )
     allowed_openids = parse_allowed_openids(raw_allowed)
     default_workspace = os.environ.get("QQ_DEFAULT_WORKSPACE", "").strip()
+    allowed_roots = parse_allowed_roots(os.environ.get("QQ_ALLOWED_ROOTS"))
     agentapi_bin = os.environ.get("AGENTAPI_BIN", "agentapi").strip() or "agentapi"
     raw_proxy = os.environ.get("QQ_PROXY_URL", "").strip()
     try:
@@ -2827,6 +3348,24 @@ def main() -> None:
     if max_auto_wakes < 0:
         max_auto_wakes = 0
 
+    raw_max_outbound_mb = (os.environ.get("QQ_MAX_OUTBOUND_FILE_MB") or "").strip()
+    try:
+        max_outbound_mb = float(raw_max_outbound_mb) if raw_max_outbound_mb else DEFAULT_MAX_OUTBOUND_FILE_MB
+    except ValueError:
+        max_outbound_mb = DEFAULT_MAX_OUTBOUND_FILE_MB
+    if max_outbound_mb <= 0:
+        max_outbound_mb = DEFAULT_MAX_OUTBOUND_FILE_MB
+    max_outbound_file_bytes = max(MAX_OUTBOUND_FILE_BYTES, int(max_outbound_mb * 1024 * 1024))
+
+    task_inspect_interval_seconds = parse_non_negative_float(
+        os.environ.get("QQ_TASK_INSPECT_INTERVAL_SECONDS"),
+        DEFAULT_TASK_INSPECT_INTERVAL_SECONDS,
+    )
+    task_stale_seconds = parse_non_negative_float(
+        os.environ.get("QQ_TASK_STALE_SECONDS"),
+        DEFAULT_TASK_STALE_SECONDS,
+    )
+
     store = BridgeStore()
     agy = AgyClient(agentapi_bin=agentapi_bin, default_model=default_model)
     coordinator = BridgeCoordinator(
@@ -2840,7 +3379,11 @@ def main() -> None:
         progress_hint_seconds=progress_hint_seconds,
         task_timeout_seconds=task_timeout_seconds,
         max_attachment_bytes=max_attachment_bytes,
+        max_outbound_file_bytes=max_outbound_file_bytes,
         max_auto_wakes=max_auto_wakes,
+        allowed_roots=allowed_roots,
+        task_inspect_interval_seconds=task_inspect_interval_seconds,
+        task_stale_seconds=task_stale_seconds,
     )
 
     effective_ws_model = coordinator.resolve_model_for_workspace(default_workspace)

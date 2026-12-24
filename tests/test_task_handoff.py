@@ -273,8 +273,10 @@ class TestTaskIpcEndpoints(AioHTTPTestCase):
         self._tmp.cleanup()
 
     async def test_tasks_watch_list_unwatch_and_detach_endpoints(self) -> None:
+        auth = {"X-Bridge-Token": "secret-tok"}
         resp = await self.client.post(
             "/api/tasks/watch",
+            headers=auth,
             json={
                 "conversation_id": "conv-ipc-1",
                 "workspace_name": "ProjX",
@@ -287,21 +289,25 @@ class TestTaskIpcEndpoints(AioHTTPTestCase):
         self.assertTrue(body["ok"])
         tid = body["task"]["id"]
 
-        list_resp = await self.client.get("/api/tasks")
+        list_resp = await self.client.get("/api/tasks", headers=auth)
         self.assertEqual(list_resp.status, 200)
         list_body = await list_resp.json()
         self.assertEqual(len(list_body["tasks"]), 1)
 
-        status_resp = await self.client.get("/api/status")
+        status_resp = await self.client.get("/api/status", headers=auth)
         status_body = await status_resp.json()
         self.assertEqual(status_body["version"], "1.0.0")
         self.assertEqual(len(status_body["watched_tasks"]), 1)
 
-        detach_resp = await self.client.post("/api/sessions/detach", json={"qq_key": "c2c:u1"})
+        detach_resp = await self.client.post(
+            "/api/sessions/detach", headers=auth, json={"qq_key": "c2c:u1"}
+        )
         self.assertEqual(detach_resp.status, 200)
         self.assertIsNone(self.store.get_session("c2c:u1")["attached_conversation_id"])
 
-        unwatch_resp = await self.client.post("/api/tasks/unwatch", json={"ref": str(tid)})
+        unwatch_resp = await self.client.post(
+            "/api/tasks/unwatch", headers=auth, json={"ref": str(tid)}
+        )
         self.assertEqual(unwatch_resp.status, 200)
         self.assertEqual(self.store.list_watched_tasks(), [])
 

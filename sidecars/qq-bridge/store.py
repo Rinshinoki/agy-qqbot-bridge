@@ -715,14 +715,20 @@ class BridgeStore:
             if row is not None:
                 return dict(row)
             if len(token) >= 4:
+                escaped = (
+                    token.lower()
+                    .replace("\\", "\\\\")
+                    .replace("%", "\\%")
+                    .replace("_", "\\_")
+                )
                 row = conn.execute(
                     """
                     SELECT * FROM watched_tasks
-                    WHERE lower(conversation_id) LIKE ?
+                    WHERE lower(conversation_id) LIKE ? ESCAPE '\\'
                     ORDER BY updated_at DESC
                     LIMIT 1
                     """,
-                    (f"{token.lower()}%",),
+                    (f"{escaped}%",),
                 ).fetchone()
                 if row is not None:
                     return dict(row)

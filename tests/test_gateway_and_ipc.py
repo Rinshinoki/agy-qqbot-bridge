@@ -157,8 +157,7 @@ class TestBridgeCoordinator(unittest.IsolatedAsyncioTestCase):
 
         self.agy.new_conversation.assert_not_awaited()
         self.agy.send_message.assert_not_awaited()
-        self.assertEqual(len(self.sent_replies), 1)
-        self.assertIn("allowed_openids", self.sent_replies[0][2])
+        self.assertEqual(len(self.sent_replies), 0)
         self.assertTrue(
             any("[UNAUTHORIZED] openid=user-bad" in entry for entry in logs.output)
         )

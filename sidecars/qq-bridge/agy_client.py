@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import re
+import secrets
 import shutil
 from pathlib import Path
 from urllib.parse import unquote, urlparse
@@ -320,7 +321,7 @@ def save_workspace_model_config(workspace_path: str, model: str) -> bool:
             existing = {}
     existing["model"] = normalize_model_name(model) or "default"
     existing.pop("default_model", None)
-    tmp_path = cfg_path.with_suffix(".json.tmp")
+    tmp_path = cfg_path.parent / f".{cfg_path.name}.{secrets.token_hex(8)}.tmp"
     try:
         tmp_path.write_text(
             json.dumps(existing, ensure_ascii=False, indent=2) + "\n",
@@ -329,6 +330,11 @@ def save_workspace_model_config(workspace_path: str, model: str) -> bool:
         tmp_path.replace(cfg_path)
         return True
     except OSError:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
         return False
 
 
@@ -421,7 +427,9 @@ class AgyClient:
             unwrapped = self._unwrap_agentapi_bat(target)
             if unwrapped:
                 return [*unwrapped, *args]
-            return ["cmd.exe", "/c", target, *args]
+            raise AgyClientError(
+                f"Refusing to execute '{target}' via cmd.exe; could not locate language_server.exe inside wrapper script."
+            )
         return [target, *args]
 
     async def _run(self, args: list[str], cwd: str | None = None) -> tuple[str, str]:
@@ -485,7 +493,7 @@ class AgyClient:
         args = ["new-conversation"]
         if resolved_model:
             args.append(f"--model={resolved_model}")
-        args.append(final_prompt)
+        args.extend(["--", final_prompt])
 
         stdout, stderr = await self._run(
             args,
@@ -511,5 +519,5 @@ class AgyClient:
         args = ["send-message", "--as-user"]
         if resolved_model:
             args.append(f"--model={resolved_model}")
-        args.extend([conversation_id, prompt])
+        args.extend(["--", conversation_id, prompt])
         await self._run(args)

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import ipaddress
 import mimetypes
 import re
 import secrets
+import socket
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,6 +22,35 @@ DEFAULT_CLEANUP_MAX_FILES = 200
 _CHUNK_SIZE = 64 * 1024
 _MAX_FILENAME_LEN = 80
 _INVALID_FILENAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+_PROMPT_CONTROL_CHARS_RE = re.compile(r"[\r\n\x00-\x1f\x7f]+")
+_DANGEROUS_EXTENSIONS = frozenset(
+    {
+        ".exe",
+        ".bat",
+        ".cmd",
+        ".ps1",
+        ".psm1",
+        ".psd1",
+        ".vbs",
+        ".vbe",
+        ".js",
+        ".jse",
+        ".wsf",
+        ".wsh",
+        ".hta",
+        ".msi",
+        ".msp",
+        ".scr",
+        ".lnk",
+        ".reg",
+        ".com",
+        ".pif",
+        ".dll",
+        ".sys",
+        ".cpl",
+        ".sh",
+    }
+)
 _CONTENT_TYPE_EXT_MAP: dict[str, str] = {
     "image/jpeg": ".jpg",
     "image/png": ".png",
@@ -155,6 +187,78 @@ def _guess_extension(content_type: str = "", url: str = "") -> str:
     return ""
 
 
+def _is_disallowed_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True if ``addr`` targets a loopback, private, link-local, or special range."""
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return (
+        addr.is_loopback
+        or addr.is_private
+        or addr.is_link_local
+        or addr.is_unspecified
+        or addr.is_multicast
+        or addr.is_reserved
+    )
+
+
+async def _validate_download_url(
+    url: str,
+    *,
+    resolver: Callable[[str, int], Awaitable[list[str]]] | None = None,
+) -> None:
+    """Validate that ``url`` is an HTTP(S) URL resolving strictly to public IP addresses."""
+    parsed = urlsplit(url)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in {"http", "https"}:
+        raise ValueError("仅允许 http/https 协议下载附件")
+    hostname = (parsed.hostname or "").strip()
+    if not hostname:
+        raise ValueError("附件 URL 缺少有效主机名")
+
+    try:
+        literal_ip = ipaddress.ip_address(hostname)
+    except ValueError:
+        literal_ip = None
+
+    if literal_ip is not None:
+        if _is_disallowed_ip(literal_ip):
+            raise ValueError(f"已拦截非公网附件地址：{hostname}")
+        return
+
+    port = parsed.port or (443 if scheme == "https" else 80)
+    if resolver is not None:
+        resolved_ips = await resolver(hostname, port)
+    else:
+        loop = asyncio.get_running_loop()
+        try:
+            infos = await loop.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise ValueError(f"附件域名解析失败：{hostname}") from exc
+        resolved_ips = []
+        for info in infos:
+            sockaddr = info[4]
+            if sockaddr and sockaddr[0]:
+                resolved_ips.append(str(sockaddr[0]))
+
+    if not resolved_ips:
+        raise ValueError(f"附件域名未解析到有效地址：{hostname}")
+
+    for raw_ip in resolved_ips:
+        clean_ip = raw_ip.split("%", 1)[0]
+        try:
+            ip_obj = ipaddress.ip_address(clean_ip)
+        except ValueError as exc:
+            raise ValueError(f"附件域名解析返回无效 IP：{raw_ip}") from exc
+        if _is_disallowed_ip(ip_obj):
+            raise ValueError(f"已拦截解析至非公网地址的附件域名：{hostname}")
+
+
+def _clean_prompt_field(value: str) -> str:
+    """Collapse newlines and control characters before embedding untrusted text in prompts."""
+    cleaned = _PROMPT_CONTROL_CHARS_RE.sub(" ", str(value or ""))
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 def sanitize_filename(filename: str, content_type: str = "", url: str = "") -> str:
     """Produce a safe Windows-compatible filename with extension and max length 80."""
     raw = (filename or "").strip()
@@ -174,6 +278,9 @@ def sanitize_filename(filename: str, content_type: str = "", url: str = "") -> s
 
     if not ext:
         ext = _guess_extension(content_type=content_type, url=url)
+
+    if ext.lower() in _DANGEROUS_EXTENSIONS:
+        ext = f"{ext}.txt"
 
     if not stem:
         stem = "attachment"
@@ -254,12 +361,16 @@ async def _default_fetch(
 ) -> int:
     import aiohttp
 
+    await _validate_download_url(meta.url)
+
     part_path = dest_path.with_name(f"{dest_path.name}.part")
     timeout = aiohttp.ClientTimeout(total=timeout_seconds)
     total = 0
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(meta.url) as resp:
+            async with session.get(meta.url, allow_redirects=False) as resp:
+                if 300 <= resp.status < 400:
+                    raise ValueError(f"已拦截附件重定向响应（HTTP {resp.status}）")
                 if resp.status != 200:
                     raise RuntimeError(f"HTTP 状态码 {resp.status}")
                 content_length = resp.content_length
@@ -368,10 +479,12 @@ def format_attachments_prompt(
         lines = ["[用户发送的本地附件（已自动下载，可直接读取分析）]"]
         for att in result.downloaded:
             kind = "图片" if (att.content_type or "").lower().startswith("image/") else "文件"
+            safe_orig = _clean_prompt_field(att.original_name) or "attachment"
+            safe_type = _clean_prompt_field(att.content_type) or "未知"
             dim_part = f"，尺寸：{att.width}x{att.height}" if att.width > 0 and att.height > 0 else ""
             lines.append(
                 f"- [{kind}] {att.local_path}"
-                f"（原名：{att.original_name}，类型：{att.content_type or '未知'}，"
+                f"（原名：{safe_orig}，类型：{safe_type}，"
                 f"大小：{format_human_size(att.size)}{dim_part}）"
             )
         sections.append("\n".join(lines))
@@ -379,7 +492,7 @@ def format_attachments_prompt(
     if result.errors:
         err_lines = ["[部分附件下载失败]"]
         for err in result.errors:
-            err_lines.append(f"- {err}")
+            err_lines.append(f"- {_clean_prompt_field(err)}")
         sections.append("\n".join(err_lines))
 
     return "\n\n".join(sections)

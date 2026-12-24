@@ -1,7 +1,7 @@
 # Antigravity × QQ 官方机器人桥接插件（`agy-qqbot-bridge`）
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![Version](https://img.shields.io/badge/Version-v1.0.0-brightgreen.svg)](#)
+[![Version](https://img.shields.io/badge/Version-v1.1.0-brightgreen.svg)](#)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20PowerShell%207-lightgrey.svg)](#快速开始开箱即用)
 [![Maintenance](https://img.shields.io/badge/维护状态-本人不定期维护-orange.svg)](#免责声明与维护说明)
 
@@ -39,7 +39,7 @@ flowchart LR
 
 1. **消息入站（QQ → Antigravity）**：本地 Sidecar 通过 `qq-botpy` 与 QQ 开放平台建立出站 WebSocket 长连接。收到消息后先校验 `allowed_openids` 白名单；通过后进入按会话隔离的 SQLite 消息队列，依次通过本机 `agentapi`（`new-conversation` / `send-message --as-user`）投递给 Antigravity，并显式透传工作区锁定的规范模型 ID。
 2. **结果回传（Antigravity → QQ）**：Antigravity 每轮回复结束时触发插件注册的 `Stop` Hook（`hooks/on_stop.py`），脚本解析回复内容并通过仅监听 `127.0.0.1` 且带随机 `X-Bridge-Token` 鉴权的本地 IPC 推送给 Sidecar，由 Sidecar 自动分段、脱敏后回传至 QQ。
-3. **跨区协同与附件通道**：内置 `workspace_manager.py` 与 `qqbot-workspace-ops` 技能，使主控会话能够安全读写其他工作区、派生/监听跨区任务（`watched_tasks`），并在用户需要时按需通过 QQ v2 文件接口将 ≤5MB 图片/文件直传至手机端。
+3. **跨区协同与附件通道**：内置 `workspace_manager.py` 与 `qqbot-workspace-ops` 技能，使主控会话能够安全读写其他工作区、派生/监听跨区任务（`watched_tasks`），并在用户需要时按需通过 QQ v2 文件接口将图片/文件回传至手机端（`≤5MB` Base64 直传、`>5MB` 分片上传，默认上限 100MB）。
 
 ---
 
@@ -51,12 +51,12 @@ flowchart LR
   - 支持在任意工作区根目录放置 `.agy-qqbot.json` 独立锁定模型，或在 QQ 发送 `/model` 实时切换（支持编号、中文别名如 `氢低`/`氦轻`/`霓虹中` 及完整规范模型 ID），完全不受桌面端其他工作区切模型影响。
 - **附件双向收发**：
   - **收**：手机 QQ 发送的图片或文件自动下载至当前工作区 `.qq_uploads/`（默认单文件上限 20MB，带过期自动清理）并转交 Antigravity 分析。
-  - **发**：Agent 可按需调用 `workspace_manager.py send-file` 将 ≤5MB 图片/文件经 QQ v2 接口回传手机端，内置敏感文件拦截（自动拒绝 `.env`、`id_rsa`、`*.pem`、`*.key`、`ipc.json`、`bridge.db` 等）。
+  - **发**：Agent 可按需调用 `workspace_manager.py send-file` 将图片/文件经 QQ v2 接口回传手机端（`≤5MB` Base64 直传，`>5MB` 四步分片上传，默认上限 100MB），内置敏感文件拦截（自动拒绝 `.env`、`id_rsa`、`*.pem`、`*.key`、`ipc.json`、`bridge.db` 等）与上传预签名 URL SSRF 校验。
 - **跨工作区管家与异步交接**：
   - 支持 `/ws` 查看本机所有工作区与会话、`/newproject`（`/np`）一键创建空项目目录并注册绑定新工作区、`/tasks` 查看跟进任务、`/attach` 与 `/detach` 临时直连或切回主控会话。
   - 支持外派任务 `--auto-wake` 静默唤醒主控汇总（带连续唤醒次数熔断保护，防止死循环）。
 - **长任务守护与上下文压缩**：
-  - 内置异步看门狗（默认 30 秒发送处理中提示、300 秒超时自动解锁并派发下条排队消息）。
+  - 内置异步看门狗（默认 30 秒发送处理中提示、300 秒超时自动解锁并派发下条排队消息）与过期 `watched_tasks` 巡检恢复机制（自动读取 `transcript.jsonl` 补发漏掉的 Stop Hook 完成通知）。
   - 支持 `/compact [保留重点]` 压缩长对话上下文，下一条消息自动携带前置摘要开启全新对话。
 - **内置中文侧边栏控制台**：在 Antigravity 侧边栏直接查看连接状态、当前工作区锁定模型、一键复制未授权 `openid`、强制解锁/重置活跃会话、管理跨区跟进任务以及在线预览最近 30 行运行日志。
 
@@ -153,6 +153,9 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -Workspace "D:
 | `QQ_PROGRESS_HINT_SECONDS` | `30` | 长任务处理中提示阈值（秒），设为 `0` 关闭 |
 | `QQ_TASK_TIMEOUT_SECONDS` | `300` | 单任务超时自动解锁阈值（秒），设为 `0` 关闭 |
 | `QQ_MAX_ATTACHMENT_MB` | `20` | QQ 入站附件单文件下载上限（MB） |
+| `QQ_MAX_OUTBOUND_FILE_MB` | `100` | QQ 出站文件上传上限（MB，`>5MB` 自动走四步分片上传） |
+| `QQ_TASK_INSPECT_INTERVAL_SECONDS` | `60` | 过期跟进任务（`watched_tasks`）后台巡检间隔（秒），设为 `0` 关闭 |
+| `QQ_TASK_STALE_SECONDS` | `300` | 跟进任务判定过期并尝试从 `transcript.jsonl` 恢复的阈值（秒），设为 `0` 关闭 |
 | `QQ_MAX_AUTO_WAKES` | `5` | 跨区子任务连续自动唤醒主控的熔断上限 |
 | `QQ_PROJECTS_ROOT` | 默认工作区父目录 | `/newproject` 新建项目的默认父目录 |
 
@@ -186,7 +189,7 @@ agy-qqbot-bridge/
 │   └── requirements.txt               # Python 依赖（qq-botpy、aiohttp）
 ├── skills/qqbot-workspace-ops/
 │   └── SKILL.md                       # 插件内置跨工作区管家技能说明
-└── tests/                             # 单元测试套件（100+ 用例）
+└── tests/                             # 单元测试套件（134 用例）
 ```
 
 ---

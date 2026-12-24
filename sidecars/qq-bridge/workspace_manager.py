@@ -18,6 +18,7 @@ import sys
 import urllib.error
 import urllib.request
 import uuid
+from collections.abc import Sequence
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,7 @@ if str(_THIS_DIR) not in sys.path:
 
 from agy_client import (
     AgyClient,
+    AgyClientError,
     WORKSPACE_CONFIG_FILENAME,
     format_model_display,
     load_workspace_model_config,
@@ -299,7 +301,8 @@ def sanitize_project_name(name: str) -> str:
     cleaned = _INVALID_PROJECT_NAME_RE.sub("", raw).strip(" .")
     if not cleaned:
         raise WorkspaceManagerError(f"Project name contains only invalid characters: {name!r}")
-    if cleaned.lower() in _WINDOWS_RESERVED_NAMES:
+    stem = cleaned.split(".", 1)[0].rstrip(" .").lower()
+    if cleaned.lower() in _WINDOWS_RESERVED_NAMES or stem in _WINDOWS_RESERVED_NAMES:
         raise WorkspaceManagerError(f"Project name is a reserved filesystem name: {name!r}")
     if len(cleaned) > 100:
         cleaned = cleaned[:100].rstrip(" .")
@@ -776,23 +779,160 @@ def find_workspace(
     return None
 
 
+_UNSET_ALLOWED_ROOT_TOKENS = frozenset({"", "none", "null", "default", "auto"})
+
+
+def parse_allowed_roots(raw: str | None) -> list[Path]:
+    """Parse ``QQ_ALLOWED_ROOTS`` (semicolon/comma/newline separated) into resolved Paths."""
+    text = (raw or "").strip()
+    if text.lower() in _UNSET_ALLOWED_ROOT_TOKENS:
+        return []
+    roots: list[Path] = []
+    seen: set[str] = set()
+    for part in re.split(r"[;,\r\n]+", text):
+        cleaned = part.strip().strip('"').strip("'").strip()
+        if not cleaned or cleaned.lower() in _UNSET_ALLOWED_ROOT_TOKENS:
+            continue
+        expanded = normalize_workspace_path(os.path.expandvars(os.path.expanduser(cleaned)))
+        if not expanded:
+            continue
+        resolved = Path(expanded).resolve()
+        key = normalize_workspace_key(str(resolved))
+        if key and key not in seen:
+            seen.add(key)
+            roots.append(resolved)
+    return roots
+
+
+def is_path_within_roots(target: str | Path, allowed_roots: Sequence[str | Path]) -> bool:
+    """Return True if ``target`` resolves inside at least one directory in ``allowed_roots``."""
+    if not allowed_roots:
+        return False
+    try:
+        target_norm = Path(os.path.normcase(str(Path(target).resolve())))
+    except OSError:
+        return False
+    for root in allowed_roots:
+        try:
+            root_norm = Path(os.path.normcase(str(Path(root).resolve())))
+            target_norm.relative_to(root_norm)
+            return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+def resolve_allowed_roots(
+    *,
+    explicit_roots: Sequence[str | Path] | None = None,
+    default_workspace: str = "",
+    projects_dir: str | Path | None = None,
+    extra_roots: Sequence[str | Path] | None = None,
+) -> list[Path]:
+    """Resolve effective allowed root directories for workspace/file operations.
+
+    When ``explicit_roots`` or ``QQ_ALLOWED_ROOTS`` is configured, only those roots are
+    allowed. Otherwise, defaults to all registered workspaces, ``default_workspace``,
+    their non-drive-root parent directories (for ``/newproject`` sibling projects),
+    configured ``projects_root``, and any caller-supplied ``extra_roots``.
+    """
+    roots: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(raw_path: str | Path, *, include_parent: bool = False) -> None:
+        raw_str = str(raw_path or "").strip()
+        if not raw_str:
+            return
+        expanded = normalize_workspace_path(os.path.expandvars(os.path.expanduser(raw_str)))
+        if not expanded:
+            return
+        resolved = Path(expanded).resolve()
+        key = normalize_workspace_key(str(resolved))
+        if key and key not in seen:
+            seen.add(key)
+            roots.append(resolved)
+        if include_parent:
+            parent = resolved.parent
+            if parent != resolved and parent.parent != parent:
+                p_key = normalize_workspace_key(str(parent))
+                if p_key and p_key not in seen:
+                    seen.add(p_key)
+                    roots.append(parent)
+
+    if explicit_roots:
+        for item in explicit_roots:
+            _add(item, include_parent=False)
+        if roots:
+            return roots
+
+    env_roots = parse_allowed_roots(os.environ.get("QQ_ALLOWED_ROOTS"))
+    if env_roots:
+        return env_roots
+
+    for ws in list_workspaces(projects_dir=projects_dir, include_default_cli=True):
+        for folder in ws.get("folders") or []:
+            _add(folder, include_parent=True)
+
+    eff_default = (default_workspace or os.environ.get("QQ_DEFAULT_WORKSPACE", "")).strip()
+    if eff_default:
+        _add(eff_default, include_parent=True)
+        cfg_file = Path(normalize_workspace_path(os.path.expandvars(os.path.expanduser(eff_default)))) / WORKSPACE_CONFIG_FILENAME
+        if cfg_file.is_file():
+            try:
+                cfg_data = json.loads(cfg_file.read_text(encoding="utf-8"))
+                if isinstance(cfg_data, dict):
+                    pr = str(cfg_data.get("projects_root") or "").strip()
+                    if pr:
+                        _add(pr, include_parent=False)
+            except (OSError, json.JSONDecodeError, TypeError):
+                pass
+
+    env_projects_root = os.environ.get("QQ_PROJECTS_ROOT", "").strip()
+    if env_projects_root:
+        _add(env_projects_root, include_parent=False)
+
+    if extra_roots:
+        for item in extra_roots:
+            _add(item, include_parent=False)
+
+    return roots
+
+
 def resolve_workspace_directory(
     workspace_or_path: str,
     projects_dir: str | Path | None = None,
+    allowed_roots: Sequence[str | Path] | None = None,
 ) -> tuple[Path, dict[str, Any] | None]:
     """Resolve a workspace name, project ID, or local directory path to ``(Path, ws_meta)``."""
     raw = (workspace_or_path or "").strip()
     if not raw:
         raise WorkspaceManagerError("Workspace name, project ID, or path is required.")
 
+    explicit = (
+        [Path(os.path.expandvars(os.path.expanduser(str(p)))).resolve() for p in allowed_roots if str(p).strip()]
+        if allowed_roots
+        else parse_allowed_roots(os.environ.get("QQ_ALLOWED_ROOTS"))
+    )
+
     ws = find_workspace(raw, projects_dir=projects_dir)
     if ws is not None and ws.get("primary_folder"):
-        return Path(ws["primary_folder"]).resolve(), ws
+        ws_path = Path(ws["primary_folder"]).resolve()
+        if explicit and not is_path_within_roots(ws_path, explicit):
+            raise WorkspaceManagerError(
+                f"Workspace directory is outside allowed roots: {ws_path}"
+            )
+        return ws_path, ws
 
     expanded = normalize_workspace_path(os.path.expandvars(os.path.expanduser(raw)))
     candidate = Path(expanded)
     if candidate.exists() and candidate.is_dir():
-        return candidate.resolve(), ws
+        resolved = candidate.resolve()
+        roots = resolve_allowed_roots(explicit_roots=allowed_roots, projects_dir=projects_dir)
+        if not roots or not is_path_within_roots(resolved, roots):
+            raise WorkspaceManagerError(
+                f"Directory is outside allowed workspace roots: {resolved}"
+            )
+        return resolved, ws
 
     raise WorkspaceManagerError(f"Workspace or directory not found: {workspace_or_path}")
 
@@ -1241,6 +1381,16 @@ def list_conversations(
     )
 
 
+def _validate_conversation_id(conversation_id: str) -> str:
+    """Validate a conversation ID and reject empty or path-traversal values."""
+    cid = (conversation_id or "").strip()
+    if not cid:
+        raise WorkspaceManagerError("conversation_id is required.")
+    if ".." in cid or "/" in cid or "\\" in cid or "\x00" in cid:
+        raise WorkspaceManagerError(f"Invalid conversation_id: {conversation_id!r}")
+    return cid
+
+
 def get_conversation(
     conversation_id: str,
     *,
@@ -1250,9 +1400,7 @@ def get_conversation(
     csrf_token: str = "",
 ) -> dict[str, Any]:
     """Fetch metadata and run state for a single conversation."""
-    cid = (conversation_id or "").strip()
-    if not cid:
-        raise WorkspaceManagerError("conversation_id is required.")
+    cid = _validate_conversation_id(conversation_id)
     workspaces = list_workspaces(projects_dir=projects_dir, include_default_cli=True)
     ws_by_id = {w["project_id"]: w for w in workspaces}
 
@@ -1349,9 +1497,7 @@ def read_conversation_transcript(
     app_data_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Read the latest user/assistant turns from a conversation transcript."""
-    cid = (conversation_id or "").strip()
-    if not cid:
-        raise WorkspaceManagerError("conversation_id is required.")
+    cid = _validate_conversation_id(conversation_id)
 
     data_root = Path(app_data_dir) if app_data_dir is not None else default_app_data_dir()
     log_dir = data_root / "brain" / cid / ".system_generated" / "logs"
@@ -1427,7 +1573,10 @@ def read_conversation_transcript(
 
 def _run_agentapi_sync(args: list[str], cwd: str | None = None, timeout: float = 30.0) -> tuple[str, str]:
     client = AgyClient(agentapi_bin=os.environ.get("AGENTAPI_BIN", "agentapi").strip() or "agentapi")
-    cmd = client._resolve_command(args)  # noqa: SLF001
+    try:
+        cmd = client._resolve_command(args)  # noqa: SLF001
+    except AgyClientError as exc:
+        raise WorkspaceManagerError(str(exc)) from exc
     try:
         completed = subprocess.run(
             cmd,
@@ -1527,7 +1676,7 @@ def create_conversation(
             args.append(f"--model={chosen_model}")
         if title.strip():
             args.append(f"--title={title.strip()}")
-        args.append(prompt.strip())
+        args.extend(["--", prompt.strip()])
         cwd = target_folder if target_folder and os.path.isdir(target_folder) else None
         stdout, stderr = _run_agentapi_sync(args, cwd=cwd)
         cid = parse_conversation_id(stdout, stderr)
@@ -1594,10 +1743,8 @@ def send_conversation_message(
     ipc_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Send a message to an existing Antigravity conversation."""
-    cid = (conversation_id or "").strip()
+    cid = _validate_conversation_id(conversation_id)
     body = (content or "").strip()
-    if not cid:
-        raise WorkspaceManagerError("conversation_id is required.")
     if not body:
         raise WorkspaceManagerError("Message content cannot be empty.")
 
@@ -1609,7 +1756,7 @@ def send_conversation_message(
         resolved_model = normalize_model_name(model)
         if resolved_model:
             args.append(f"--model={resolved_model}")
-    args.extend([cid, body])
+    args.extend(["--", cid, body])
     try:
         _run_agentapi_sync(args)
     except WorkspaceManagerError as exc:
@@ -1695,9 +1842,7 @@ def update_conversation(
     csrf_token: str = "",
 ) -> dict[str, Any]:
     """Update annotations on an Antigravity conversation (rename/archive/pin/star/tags)."""
-    cid = (conversation_id or "").strip()
-    if not cid:
-        raise WorkspaceManagerError("conversation_id is required.")
+    cid = _validate_conversation_id(conversation_id)
     annotations: dict[str, Any] = {}
     if title is not None:
         annotations["title"] = title
@@ -1729,9 +1874,7 @@ def delete_conversation(
     csrf_token: str = "",
 ) -> dict[str, Any]:
     """Permanently delete a conversation; requires explicit ``confirm=True``."""
-    cid = (conversation_id or "").strip()
-    if not cid:
-        raise WorkspaceManagerError("conversation_id is required.")
+    cid = _validate_conversation_id(conversation_id)
     if not confirm:
         return {
             "ok": False,

@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import json
 
-def render_dashboard_html() -> str:
-    """Return the self-contained Chinese HTML dashboard."""
-    return """<!DOCTYPE html>
+
+def render_dashboard_html(bridge_token: str = "") -> str:
+    """Return the self-contained Chinese HTML dashboard with an embedded IPC token."""
+    token_literal = json.dumps(str(bridge_token or "")).replace("</", "<\\/")
+    return _DASHBOARD_HTML_TEMPLATE.replace("__BRIDGE_TOKEN__", token_literal)
+
+
+_DASHBOARD_HTML_TEMPLATE = """<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
@@ -299,6 +305,7 @@ def render_dashboard_html() -> str:
   <div id="toast" class="toast"></div>
 
   <script>
+    const BRIDGE_TOKEN = __BRIDGE_TOKEN__;
     const TEXT = {
       proxyDirect: "直连（未启用代理）",
       logsCopied: "已复制最近日志",
@@ -528,9 +535,17 @@ def render_dashboard_html() -> str:
       }
     }
 
+    function apiFetch(url, options = {}) {
+      const headers = Object.assign({}, options.headers || {});
+      if (BRIDGE_TOKEN) {
+        headers["X-Bridge-Token"] = BRIDGE_TOKEN;
+      }
+      return fetch(url, Object.assign({}, options, { headers }));
+    }
+
     async function taskAction(endpoint, ref, okMsg) {
       try {
-        const res = await fetch(endpoint, {
+        const res = await apiFetch(endpoint, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ ref })
@@ -548,7 +563,7 @@ def render_dashboard_html() -> str:
 
     async function sessionAction(endpoint, qqKey, okMsg) {
       try {
-        const res = await fetch(endpoint, {
+        const res = await apiFetch(endpoint, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ qq_key: qqKey })
@@ -567,7 +582,7 @@ def render_dashboard_html() -> str:
 
     async function fetchLogs() {
       try {
-        const res = await fetch("/api/logs?lines=30");
+        const res = await apiFetch("/api/logs?lines=30");
         if (!res.ok) return;
         const data = await res.json();
         latestLogText = data.text || "";
@@ -582,7 +597,7 @@ def render_dashboard_html() -> str:
 
     async function fetchStatus() {
       try {
-        const res = await fetch("/api/status");
+        const res = await apiFetch("/api/status");
         if (!res.ok) return;
         const data = await res.json();
         renderState(data);

@@ -233,6 +233,7 @@ class TestSendFileIpcEndpoint(AioHTTPTestCase):
         self.assertEqual(ok_resp.status, 200)
 
     async def test_file_too_large_rejected(self) -> None:
+        self.coord.max_outbound_file_bytes = bridge_main.MAX_OUTBOUND_FILE_BYTES
         big = self.tmp_dir / "big.bin"
         big.write_bytes(b"x" * (bridge_main.MAX_OUTBOUND_FILE_BYTES + 1))
         resp = await self.client.post(

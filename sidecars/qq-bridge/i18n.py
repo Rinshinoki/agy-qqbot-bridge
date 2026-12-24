@@ -47,6 +47,10 @@ MESSAGES: dict[str, str] = {
     ),
     "cd_not_found": "目录不存在：{path}",
     "cd_not_dir": "路径不是目录：{path}",
+    "cd_not_allowed": (
+        "拒绝切换工作目录：{path}\n"
+        "该目录不在允许的根目录白名单（allowed_roots）范围内。如需放行，请在插件设置中配置 allowed_roots。"
+    ),
     "cd_success": (
         "已切换工作目录为：{path}\n"
         "已重置 conversation_id 绑定，下一条消息将在此目录开启新对话。"
@@ -120,6 +124,13 @@ MESSAGES: dict[str, str] = {
         "任务：{title} ({short_id})\n"
         "错误信息：{summary}\n\n"
         "提示：如需直接排查该任务，发送 /attach {task_id}。"
+    ),
+    "task_recovered_push": (
+        "[跨工作区任务兜底汇报 #{task_id}]\n"
+        "工作区：{workspace}\n"
+        "任务：{title} ({short_id})\n"
+        "检测到该任务长时间未触发 Stop Hook，已从会话记录读取最新回复：\n{summary}\n\n"
+        "提示：摘要已自动记入主控会话上下文；如需直接追问该任务，发送 /attach {task_id}。"
     ),
     "handoff_context_prefix": (
         "[跨工作区任务自动交接记录 - 以下外派任务已完成并已向用户推送摘要，请在后续对话中知晓]\n"

@@ -383,7 +383,7 @@ class TestWorkspaceManager(unittest.TestCase):
         with patch.object(wm, "_run_agentapi_sync", return_value=("ok", "")) as mock_send:
             sent = wm.send_conversation_message("conv-created-99", "继续第二步")
             self.assertTrue(sent["ok"])
-            mock_send.assert_called_once_with(["send-message", "conv-created-99", "继续第二步"])
+            mock_send.assert_called_once_with(["send-message", "--", "conv-created-99", "继续第二步"])
 
 
 class TestWsCommandAndEndpoint(unittest.IsolatedAsyncioTestCase):
@@ -440,12 +440,15 @@ class TestWsCommandAndEndpoint(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("开发登录页", sent[-1])
                 self.assertIn("12345678", sent[-1])
 
-                runner, _site, port, _token, _ipc = await start_ipc_server(
+                runner, _site, port, token, _ipc = await start_ipc_server(
                     coordinator, data_dir, preferred_port=0
                 )
                 try:
                     async with aiohttp.ClientSession() as session:
-                        async with session.get(f"http://127.0.0.1:{port}/api/workspaces") as resp:
+                        async with session.get(
+                            f"http://127.0.0.1:{port}/api/workspaces",
+                            headers={"X-Bridge-Token": token},
+                        ) as resp:
                             self.assertEqual(resp.status, 200)
                             body = await resp.json()
                             self.assertTrue(body["ok"])

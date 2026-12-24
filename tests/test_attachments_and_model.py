@@ -423,7 +423,7 @@ class TestAttachmentsAndModelCoordinator(unittest.IsolatedAsyncioTestCase):
         )
 
         self.agy.new_conversation.assert_not_awaited()
-        self.assertEqual(self.sent_replies[-1][2], t("unauthorized"))
+        self.assertEqual(self.sent_replies, [])
         self.assertTrue(
             any(
                 item["openid"] == "stranger-openid"
@@ -633,18 +633,33 @@ class TestModelPresetsAndPersistence(unittest.TestCase):
             killed: list[int] = []
 
             # No existing pid file -> writes current pid, returns None
-            result = enforce_single_instance(pid_file, current_pid=1001, killer=killed.append)
+            result = enforce_single_instance(
+                pid_file,
+                current_pid=1001,
+                killer=killed.append,
+                process_verifier=lambda _p: True,
+            )
             self.assertIsNone(result)
             self.assertEqual(pid_file.read_text(encoding="utf-8").strip(), "1001")
             self.assertEqual(killed, [])
 
             # Existing pid file with same pid -> does not call killer, returns None
-            result = enforce_single_instance(pid_file, current_pid=1001, killer=killed.append)
+            result = enforce_single_instance(
+                pid_file,
+                current_pid=1001,
+                killer=killed.append,
+                process_verifier=lambda _p: True,
+            )
             self.assertIsNone(result)
             self.assertEqual(killed, [])
 
             # Existing pid file with different pid -> kills old pid, overwrites, returns old pid
-            result = enforce_single_instance(pid_file, current_pid=2002, killer=killed.append)
+            result = enforce_single_instance(
+                pid_file,
+                current_pid=2002,
+                killer=killed.append,
+                process_verifier=lambda _p: True,
+            )
             self.assertEqual(result, 1001)
             self.assertEqual(killed, [1001])
             self.assertEqual(pid_file.read_text(encoding="utf-8").strip(), "2002")
@@ -664,14 +679,16 @@ class TestModelIpcEndpoint(unittest.IsolatedAsyncioTestCase):
                 bridge_logger=logging.getLogger("test_api_model"),
                 data_dir=data_dir,
             )
-            runner, _site, port, _token, _ipc_path = await start_ipc_server(
+            runner, _site, port, token, _ipc_path = await start_ipc_server(
                 coordinator, data_dir, preferred_port=0
             )
+            auth = {"X-Bridge-Token": token}
             try:
                 async with ClientSession() as session:
                     # Valid model update (index 8 -> gemini-4-neon-medium)
                     async with session.post(
                         f"http://127.0.0.1:{port}/api/model",
+                        headers=auth,
                         json={"model": "8"},
                     ) as resp:
                         self.assertEqual(resp.status, 200)
@@ -686,6 +703,7 @@ class TestModelIpcEndpoint(unittest.IsolatedAsyncioTestCase):
                     # Missing model -> 400
                     async with session.post(
                         f"http://127.0.0.1:{port}/api/model",
+                        headers=auth,
                         json={},
                     ) as resp:
                         self.assertEqual(resp.status, 400)
@@ -694,7 +712,7 @@ class TestModelIpcEndpoint(unittest.IsolatedAsyncioTestCase):
                     async with session.post(
                         f"http://127.0.0.1:{port}/api/model",
                         data="{not-json",
-                        headers={"Content-Type": "application/json"},
+                        headers={**auth, "Content-Type": "application/json"},
                     ) as resp:
                         self.assertEqual(resp.status, 400)
             finally:

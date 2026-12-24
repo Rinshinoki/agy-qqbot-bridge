@@ -1,7 +1,7 @@
 {
   "name": "agy-qqbot-bridge",
   "displayName": "QQ 机器人桥接",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "非官方个人开源插件：通过 WebSocket 长连接与 Stop Hook，将 QQ 官方机器人（私聊与群 @）接入本机桌面端 Antigravity 对话。",
   "author": {
     "name": "Rinshinoki",

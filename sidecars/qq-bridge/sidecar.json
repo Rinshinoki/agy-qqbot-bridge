@@ -25,6 +25,7 @@
     "QQ_DEFAULT_MODEL": "${default_model}",
     "QQ_IPC_PORT": "${ipc_port}",
     "QQ_PROXY_URL": "${proxy_url}",
+    "QQ_ALLOWED_ROOTS": "${allowed_roots}",
     "PYTHONUTF8": "1",
     "NO_PROXY": "*",
     "HTTP_PROXY": "",
@@ -80,6 +81,14 @@
       "string_arg": {
         "default_value": "none",
         "placeholder": "none（直连）或 http://127.0.0.1:7892"
+      }
+    },
+    {
+      "key": "allowed_roots",
+      "description": "可选：允许 /cd 切换工作目录、跨区文件操作与外发文件的本地根目录白名单（多个目录用分号 ; 或逗号分隔）。保持默认 none 时，默认仅放行已注册工作区、默认工作区及其父目录（兼容 /newproject）。",
+      "string_arg": {
+        "default_value": "none",
+        "placeholder": "none（默认放行工作区及其父目录）或 E:\\Projects;D:\\Work"
       }
     }
   ],
